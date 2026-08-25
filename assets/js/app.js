@@ -13,6 +13,7 @@ const API = {
     discover: 'api/discover.php',
     settings: 'api/settings.php',
     events: 'api/events.php',
+    traceroute: 'api/traceroute.php',
 };
 
 const DEVICE_TYPES = [
@@ -322,13 +323,56 @@ function renderLinks() {
         hit.appendChild(title);
 
         hit.addEventListener('click', (e) => { e.stopPropagation(); openConnModal(c); });
-        hit.addEventListener('mouseenter', (e) => { line.classList.add('highlight'); showConnTooltip(c, e); });
+        hit.addEventListener('mouseenter', (e) => {
+            line.classList.add('highlight');
+            showConnTooltip(c, e);
+            highlightConnEndpoints(c);
+        });
         hit.addEventListener('mousemove', (e) => moveConnTooltip(e));
-        hit.addEventListener('mouseleave', () => { line.classList.remove('highlight'); hideConnTooltip(); });
+        hit.addEventListener('mouseleave', () => {
+            line.classList.remove('highlight');
+            hideConnTooltip();
+            clearConnEndpointHighlight();
+        });
 
         svg.appendChild(line);
         svg.appendChild(hit);
     });
+}
+
+/**
+ * Al pasar el mouse sobre una línea de conexión, marca con un efecto visual
+ * el puerto exacto (o el "puntito" único) de cada extremo, para ubicarlo de
+ * un vistazo en la tarjeta. Si el extremo es un equipo multipuerto pero la
+ * conexión no tiene un puerto físico asignado (típico de WiFi), resalta la
+ * tarjeta completa en lugar de un puerto puntual, ya que no corresponde a uno.
+ */
+function highlightConnEndpoints(c) {
+    highlightEndpoint(c.source_device_id, c.source_port_id);
+    highlightEndpoint(c.dest_device_id, c.dest_port_id);
+}
+
+function highlightEndpoint(deviceId, portId) {
+    const card = el.world.querySelector('.device-card[data-id="' + deviceId + '"]');
+    if (!card) return;
+    // Remarca la tarjeta completa además del puerto puntual: en un switch o
+    // router con muchos puertos, el puntito solo puede perderse en la
+    // grilla — el borde de la tarjeta ayuda a ubicar de un vistazo cuál de
+    // los dos extremos es, incluso mirando el mapa completo.
+    card.classList.add('endpoint-hover');
+    if (portId) {
+        const dot = card.querySelector('.port-dot[data-port-id="' + portId + '"]');
+        if (dot) { dot.classList.add('port-hover'); return; }
+    }
+    const singleDot = card.querySelector('.dc-single-footer .status-dot');
+    if (singleDot) { singleDot.classList.add('port-hover'); return; }
+    card.classList.add('conn-hover-card');
+}
+
+function clearConnEndpointHighlight() {
+    el.world.querySelectorAll('.port-dot.port-hover, .status-dot.port-hover').forEach((n) => n.classList.remove('port-hover'));
+    el.world.querySelectorAll('.device-card.conn-hover-card, .device-card.endpoint-hover')
+        .forEach((n) => n.classList.remove('conn-hover-card', 'endpoint-hover'));
 }
 
 /** Texto de "puerto" de un extremo de la conexión, para el tooltip al pasar el mouse. */
@@ -665,7 +709,11 @@ function openDeviceDetail(device, silent) {
     html += `<div class="detail-actions">
         <button class="btn btn-primary" id="btnEditFromDetail">✏️ Editar</button>
         <button class="btn" id="btnConnectFromDetail">🔗 Conectar desde acá</button>
+        ${device.ip_address ? '<button class="btn" id="btnTraceroute">🛰️ Verificar ruta</button>' : ''}
     </div>`;
+    if (device.ip_address) {
+        html += `<div id="tracerouteBox" class="traceroute-box hidden"></div>`;
+    }
 
     html += `<h3 style="font-size:11.5px;text-transform:uppercase;color:var(--text-muted);margin:14px 0 8px;">Conexiones (${myConns.length})</h3>`;
     html += myConns.length ? myConns.map((c) => connItemHtml(c, device.id)).join('') : '<p class="muted">Sin conexiones registradas.</p>';
@@ -688,6 +736,9 @@ function openDeviceDetail(device, silent) {
             : '';
         updateConnectBanner('Origen: <b>' + escapeHtml(device.name) + portNote + '</b>. Ahora hacé clic en el <b>destino</b>.');
     });
+    if (device.ip_address) {
+        $('btnTraceroute').addEventListener('click', () => runTracerouteFor(device));
+    }
     el.detailBody.querySelectorAll('.conn-item').forEach((item) => {
         item.addEventListener('click', () => openConnModal(state.connById[item.dataset.connId]));
     });
@@ -719,6 +770,45 @@ function renderHistoryBox(containerEl, r) {
         return `<div class="history-row"><span>${escapeHtml(label)}</span><span class="muted">${formatDate(ev.occurred_at)}</span></div>`;
     }).join('');
     containerEl.innerHTML = summary + '<div class="history-list">' + rows + '</div>';
+}
+
+// ============================================================ traceroute
+async function runTracerouteFor(device) {
+    const box = $('tracerouteBox');
+    if (!box) return;
+    box.classList.remove('hidden');
+    box.innerHTML = '<p class="muted">Verificando ruta a ' + escapeHtml(device.ip_address) + '… (puede tardar unos segundos)</p>';
+    try {
+        const r = await apiFetch(API.traceroute + '?ip=' + encodeURIComponent(device.ip_address));
+        box.innerHTML = tracerouteResultHtml(r);
+    } catch (e) {
+        box.innerHTML = '<p class="muted">No se pudo verificar la ruta.</p>';
+    }
+}
+
+function tracerouteResultHtml(r) {
+    if (r.error) {
+        return `<div class="traceroute-result tr-error">⚠ ${escapeHtml(r.error)}</div>`;
+    }
+    const hopsHtml = r.hops.map((h) => {
+        const label = h.ip ? escapeHtml(h.ip) : '<span class="muted">sin respuesta</span>';
+        return `<div class="tr-hop"><span class="tr-hop-num">${h.hop}</span><span>${label}</span></div>`;
+    }).join('');
+
+    let summary;
+    if (!r.reached) {
+        summary = '⚠ No se obtuvo respuesta del destino. Puede estar caído, filtrando ICMP, o la ruta no se pudo completar.';
+    } else if (r.direct) {
+        summary = '✅ Mismo segmento local: respondió en 1 salto (no hay routers de por medio hasta acá).';
+    } else {
+        const n = r.hop_count - 1;
+        summary = `↪ Ruteado a través de ${n} salto${n === 1 ? '' : 's'} intermedio${n === 1 ? '' : 's'} antes de llegar. Esto NO indica switch ni puerto — solo saltos de ruteo (capa 3).`;
+    }
+
+    return `<div class="traceroute-result">
+        <div class="tr-summary">${summary}</div>
+        <div class="tr-hops">${hopsHtml}</div>
+    </div>`;
 }
 
 // ============================================================ dashboard
