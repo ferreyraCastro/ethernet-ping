@@ -10,14 +10,20 @@
  */
 require_once __DIR__ . '/../includes/db.php';
 require_once __DIR__ . '/../includes/functions.php';
+require_once __DIR__ . '/../includes/auth.php';
 
 $pdo = db();
+require_auth_api($pdo);
 $method = $_SERVER['REQUEST_METHOD'];
 
 const SETTINGS_KEYS = [
     'ping_interval_seconds', 'ping_timeout_ms', 'ping_count', 'scan_subnet',
     'notify_telegram_enabled', 'notify_telegram_bot_token', 'notify_telegram_chat_id',
     'notify_email_enabled', 'notify_email_to', 'notify_cooldown_minutes',
+    'notify_escalation_enabled', 'notify_escalation_minutes',
+    'notify_escalation_telegram_chat_id', 'notify_escalation_email_to',
+    'ping_samples_retention_hours',
+    'map_background_image', 'map_background_opacity',
 ];
 
 function all_settings(PDO $pdo): array

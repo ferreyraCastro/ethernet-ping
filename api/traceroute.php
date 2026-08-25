@@ -11,11 +11,14 @@ require_once __DIR__ . '/../includes/db.php';
 require_once __DIR__ . '/../includes/functions.php';
 require_once __DIR__ . '/../includes/discover.php';
 require_once __DIR__ . '/../includes/traceroute.php';
+require_once __DIR__ . '/../includes/auth.php';
 
 $method = $_SERVER['REQUEST_METHOD'];
 if ($method !== 'GET') {
     json_error('Método no soportado.', 405);
 }
+
+require_auth_api(db());
 
 $ip = trim((string) ($_GET['ip'] ?? ''));
 if ($ip === '' || !is_valid_host($ip)) {

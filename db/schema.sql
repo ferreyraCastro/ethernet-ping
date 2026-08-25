@@ -31,6 +31,14 @@ CREATE TABLE IF NOT EXISTS devices (
     INDEX idx_devices_ip (ip_address)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- Columnas agregadas después del lanzamiento inicial. "ADD COLUMN IF NOT
+-- EXISTS" (MariaDB 10.0+ / MySQL 8.0.29+, lo que trae XAMPP hoy) hace que
+-- también sea seguro reimportar este archivo sobre una base existente: si
+-- la columna ya está, no hace nada; si no está, la agrega sin tocar filas.
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS maintenance_enabled TINYINT(1) NOT NULL DEFAULT 0;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS maintenance_until   DATETIME NULL;
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS maintenance_note    VARCHAR(255) NULL;
+
 -- ---------------------------------------------------------------------
 -- device_ports: puertos físicos de dispositivos multipuerto
 -- (switches, routers, patch panels). Se generan automáticamente
@@ -94,7 +102,15 @@ INSERT IGNORE INTO settings (`key`, `value`) VALUES
     ('notify_telegram_chat_id', ''),
     ('notify_email_enabled', '0'),
     ('notify_email_to', ''),
-    ('notify_cooldown_minutes', '15');
+    ('notify_cooldown_minutes', '15'),
+    ('ping_samples_retention_hours', '72'),
+    ('notify_escalation_enabled', '0'),
+    ('notify_escalation_minutes', '30'),
+    ('notify_escalation_telegram_chat_id', ''),
+    ('notify_escalation_email_to', ''),
+    ('auth_password_hash', ''),
+    ('map_background_image', ''),
+    ('map_background_opacity', '35');
 
 -- ---------------------------------------------------------------------
 -- status_events: historial de cambios de estado (para poder ver caídas
@@ -112,4 +128,26 @@ CREATE TABLE IF NOT EXISTS status_events (
     occurred_at   DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     notified      TINYINT(1) NOT NULL DEFAULT 0,
     INDEX idx_events_entity (entity_type, entity_id, occurred_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- "escalated": si ya se mandó el aviso de escalamiento (segundo aviso, a un
+-- contacto distinto) para la caída que empezó en esta fila, para no repetirlo
+-- en cada chequeo mientras sigue caído.
+ALTER TABLE status_events ADD COLUMN IF NOT EXISTS escalated TINYINT(1) NOT NULL DEFAULT 0;
+
+-- ---------------------------------------------------------------------
+-- ping_samples: una fila por cada chequeo de ping (no solo cuando cambia
+-- el estado), para poder graficar la latencia en el tiempo y ver si un
+-- equipo empieza a responder más lento antes de caerse del todo. Se poda
+-- automáticamente en cada barrido según ping_samples_retention_hours.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS ping_samples (
+    id            INT AUTO_INCREMENT PRIMARY KEY,
+    device_id     INT NOT NULL,
+    checked_at    DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    status        VARCHAR(10) NOT NULL,
+    avg_ms        DECIMAL(7,2) NULL,
+    loss_pct      TINYINT NULL,
+    FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE,
+    INDEX idx_samples_device (device_id, checked_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

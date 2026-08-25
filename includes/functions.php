@@ -69,6 +69,20 @@ function valid_type(?string $t): string
 }
 
 /**
+ * Normaliza una fecha/hora recibida del frontend (formato "datetime-local"
+ * del navegador, "2026-08-25T14:30", o ya "2026-08-25 14:30:00") a un
+ * DATETIME de MySQL. Devuelve null si viene vacío o no se puede interpretar.
+ */
+function normalize_datetime(?string $v): ?string
+{
+    if ($v === null) return null;
+    $v = trim(str_replace('T', ' ', $v));
+    if ($v === '') return null;
+    $ts = strtotime($v);
+    return $ts === false ? null : date('Y-m-d H:i:s', $ts);
+}
+
+/**
  * Genera (o ajusta) las filas de device_ports para un dispositivo multipuerto,
  * preservando los puertos existentes (y sus conexiones) cuando se reduce/crece el conteo.
  */
@@ -97,10 +111,39 @@ function sync_device_ports(PDO $pdo, int $deviceId, ?int $portCount): void
 }
 
 /**
+ * Un dispositivo está "en mantenimiento" si se activó manualmente y (si se
+ * puso una hora límite) esa hora todavía no pasó. El barrido de ping ya se
+ * encarga de apagar el flag solo cuando vence, pero esta función es la
+ * fuente de verdad para todo lo demás (sirve aunque no se haya corrido un
+ * barrido justo después de vencer).
+ */
+function is_device_in_maintenance(array $device): bool
+{
+    if (empty($device['maintenance_enabled'])) return false;
+    if (empty($device['maintenance_until'])) return true; // sin hora límite = indefinido hasta que lo apaguen a mano
+    $until = strtotime($device['maintenance_until']);
+    return $until !== false && $until > time();
+}
+
+/** true si cualquiera de los dos extremos de una conexión está en mantenimiento. */
+function is_connection_in_maintenance(PDO $pdo, int $sourceId, int $destId): bool
+{
+    $stmt = $pdo->prepare(
+        'SELECT maintenance_enabled, maintenance_until FROM devices WHERE id IN (?, ?)'
+    );
+    $stmt->execute([$sourceId, $destId]);
+    foreach ($stmt->fetchAll() as $d) {
+        if (is_device_in_maintenance($d)) return true;
+    }
+    return false;
+}
+
+/**
  * Recalcula el estado efectivo de una conexión a partir del modo (auto/manual)
  * y del estado de ping de los dispositivos en sus extremos. Si el estado
  * cambió respecto al que tenía, queda registrado en el historial y, si
- * corresponde, dispara una notificación.
+ * corresponde (y ninguno de los dos extremos está en mantenimiento), dispara
+ * una notificación.
  */
 function recalc_connection_status(PDO $pdo, int $connectionId): void
 {
@@ -123,7 +166,9 @@ function recalc_connection_status(PDO $pdo, int $connectionId): void
     if ($status !== $oldStatus) {
         $label = connection_label($pdo, $conn);
         $eventId = record_status_event($pdo, 'connection', $connectionId, $label, $oldStatus, $status);
-        maybe_notify_transition($pdo, 'connection', $connectionId, $label, $oldStatus, $status, $eventId);
+        if (!is_connection_in_maintenance($pdo, (int) $conn['source_device_id'], (int) $conn['dest_device_id'])) {
+            maybe_notify_transition($pdo, 'connection', $connectionId, $label, $oldStatus, $status, $eventId);
+        }
     }
 }
 
@@ -188,6 +233,66 @@ function compute_auto_status(PDO $pdo, int $sourceId, int $destId): string
         }
     }
     return $worst;
+}
+
+/**
+ * % de disponibilidad de un dispositivo/conexión en los últimos $days días,
+ * calculado a partir del historial de status_events (no necesita guardar
+ * cada ping, solo las transiciones). Solo "red" cuenta como caída — gris/
+ * amarillo no restan uptime. Si el dispositivo/conexión se creó dentro de
+ * la ventana pedida, la ventana se acorta a partir de su creación (no se le
+ * cobra como "caído" el tiempo antes de existir). Sin ningún evento previo
+ * al inicio de la ventana, se asume que estaba activo (no hay forma de saber
+ * lo contrario, y es preferible no mostrar 0% por falta de datos).
+ */
+function compute_uptime_pct(PDO $pdo, string $entityType, int $entityId, int $days, ?string $createdAt = null): array
+{
+    $now = time();
+    $windowStart = $now - $days * 86400;
+    if ($createdAt) {
+        $createdTs = strtotime($createdAt);
+        if ($createdTs !== false && $createdTs > $windowStart) {
+            $windowStart = $createdTs;
+        }
+    }
+    if ($windowStart >= $now) {
+        return ['uptime_pct' => null, 'window_seconds' => 0, 'down_seconds' => 0];
+    }
+    $windowStartSql = date('Y-m-d H:i:s', $windowStart);
+
+    $stmt = $pdo->prepare(
+        'SELECT to_status FROM status_events
+          WHERE entity_type = ? AND entity_id = ? AND occurred_at < ?
+          ORDER BY occurred_at DESC LIMIT 1'
+    );
+    $stmt->execute([$entityType, $entityId, $windowStartSql]);
+    $prior = $stmt->fetchColumn();
+    $state = $prior !== false ? valid_status($prior) : 'green';
+
+    $stmt = $pdo->prepare(
+        'SELECT to_status, occurred_at FROM status_events
+          WHERE entity_type = ? AND entity_id = ? AND occurred_at >= ?
+          ORDER BY occurred_at ASC'
+    );
+    $stmt->execute([$entityType, $entityId, $windowStartSql]);
+
+    $downSeconds = 0;
+    $cursor = $windowStart;
+    foreach ($stmt->fetchAll() as $ev) {
+        $t = strtotime($ev['occurred_at']);
+        if ($t === false) continue;
+        if ($state === 'red') $downSeconds += max(0, $t - $cursor);
+        $cursor = $t;
+        $state = valid_status($ev['to_status']);
+    }
+    if ($state === 'red') {
+        $downSeconds += max(0, $now - $cursor);
+    }
+
+    $windowSeconds = max(1, $now - $windowStart);
+    $uptimePct = max(0, min(100, round((1 - ($downSeconds / $windowSeconds)) * 100, 2)));
+
+    return ['uptime_pct' => $uptimePct, 'window_seconds' => $windowSeconds, 'down_seconds' => $downSeconds];
 }
 
 /** Lee un valor de la tabla settings (o el default si no existe). */

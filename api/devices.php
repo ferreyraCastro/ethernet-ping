@@ -1,8 +1,10 @@
 <?php
 require_once __DIR__ . '/../includes/db.php';
 require_once __DIR__ . '/../includes/functions.php';
+require_once __DIR__ . '/../includes/auth.php';
 
 $pdo = db();
+require_auth_api($pdo);
 $method = $_SERVER['REQUEST_METHOD'];
 
 switch ($method) {
@@ -106,6 +108,9 @@ function handle_put(PDO $pdo): void
         'pos_x'        => fn($v) => (int) $v,
         'pos_y'        => fn($v) => (int) $v,
         'ping_enabled' => fn($v) => (int) (bool) $v,
+        'maintenance_enabled' => fn($v) => (int) (bool) $v,
+        'maintenance_until'   => fn($v) => normalize_datetime($v === '' ? null : $v),
+        'maintenance_note'    => fn($v) => ($v === null || $v === '') ? null : clean_str((string) $v, 255),
     ];
 
     $set = [];

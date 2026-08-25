@@ -5,12 +5,14 @@
  */
 require_once __DIR__ . '/../includes/db.php';
 require_once __DIR__ . '/../includes/functions.php';
+require_once __DIR__ . '/../includes/auth.php';
 
 if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'GET') {
     json_error('Método no soportado.', 405);
 }
 
 $pdo = db();
+require_auth_api($pdo);
 
 // --- Dispositivos: total, por tipo, por estado --------------------------
 $devices = $pdo->query('SELECT id, name, type, ip_address, status, port_count, last_checked FROM devices')->fetchAll();

@@ -1,8 +1,10 @@
 <?php
 require_once __DIR__ . '/../includes/db.php';
 require_once __DIR__ . '/../includes/functions.php';
+require_once __DIR__ . '/../includes/auth.php';
 
 $pdo = db();
+require_auth_api($pdo);
 $method = $_SERVER['REQUEST_METHOD'];
 
 const JOIN_SELECT = '

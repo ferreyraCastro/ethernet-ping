@@ -194,17 +194,21 @@ puntual de hoy?".
 ```
 ethernet-ping/
 ├─ index.php                  Página principal (el mapa)
+├─ login.php                  Pantalla de login (solo si se configuró contraseña)
 ├─ config.php                 Datos de conexión a MySQL
 ├─ db/
 │  ├─ schema.sql               Esquema completo de la base de datos
 │  └─ seed.sql                  Datos de ejemplo (opcional)
-├─ includes/                   Lógica compartida (PDO, ping, escaneo, notificaciones, helpers)
+├─ includes/                   Lógica compartida (PDO, ping, escaneo, notificaciones,
+│                              login, backup, traceroute, helpers)
 ├─ api/                        Endpoints JSON: devices, ports, connections, ping, stats,
-│                              discover, settings, events
+│                              discover, settings, events, auth, backup, device_stats,
+│                              traceroute, map_background
 ├─ bin/ping_cli.php            Chequeo de ping por línea de comandos (Task Scheduler)
 └─ assets/
    ├─ css/style.css
-   └─ js/app.js                Todo el frontend (sin dependencias externas)
+   ├─ js/app.js                Todo el frontend (sin dependencias externas)
+   └─ uploads/                 Imagen de fondo del mapa (se crea sola al subir una)
 ```
 
 ## 6. Próximos pasos posibles (no incluidos en esta versión)
@@ -218,3 +222,44 @@ ethernet-ping/
 
 La base de datos y la API ya están pensadas para poder incorporar esto más
 adelante sin rehacer el sistema.
+
+## 7. Funciones agregadas después del lanzamiento
+
+Estas funciones se sumaron después de la versión inicial. **No hace falta
+ningún paso especial de migración**: `db/schema.sql` sigue siendo el único
+archivo de base de datos y sigue siendo seguro reimportarlo sobre una base
+ya existente (agrega las columnas/tablas que falten con `ADD COLUMN IF NOT
+EXISTS` y `CREATE TABLE IF NOT EXISTS`, sin tocar ni borrar nada de lo que
+ya tenías cargado).
+
+- **🛠 Modo mantenimiento**: desde el detalle de cualquier dispositivo,
+  "Activar mantenimiento" silencia sus avisos de Telegram/correo (y los de
+  sus conexiones) por un tiempo elegido o hasta que lo desactives a mano.
+  El mapa y el historial siguen mostrando el estado real; solo se cortan
+  las notificaciones.
+- **📈 Latencia y % de disponibilidad**: el detalle de cada dispositivo con
+  IP muestra un gráfico de latencia (ms) de los últimos pings y el % de
+  tiempo activo en los últimos 7 días, calculado del historial de caídas.
+  Las muestras de latencia se guardan por un tiempo configurable (⚙
+  Configuración → "Historial de latencia", 72 horas por defecto) y se podan
+  solas.
+- **🚨 Escalamiento de alertas**: en ⚙ Configuración se puede activar un
+  segundo aviso (a otro chat de Telegram o correo) si algo sigue caído
+  después de N minutos — para lo que no se puede permitir que pase
+  desapercibido.
+- **💾 Backup / restore**: en ⚙ Configuración → "Copia de seguridad" se
+  puede descargar un archivo con todo (dispositivos, conexiones,
+  configuración, historial reciente) y restaurarlo después. Restaurar
+  **reemplaza** los datos actuales, por eso pide confirmación explícita.
+- **🔒 Login opcional**: en ⚙ Configuración → "Seguridad · Login" se puede
+  poner una contraseña para todo el sitio. Mientras no se configure
+  ninguna, el sitio queda abierto igual que antes (no rompe nada de lo que
+  ya tenías andando). Con una contraseña puesta, `login.php` pide iniciar
+  sesión y aparece un botón "🚪 Salir" en la barra superior.
+- **🖼️ Fondo del mapa**: en ⚙ Configuración → "Fondo del mapa" se puede
+  subir una foto o plano del estudio como fondo del canvas (con opacidad
+  ajustable), para ubicar los equipos sobre el lugar físico real además de
+  cómo están conectados entre sí.
+- **🔍 Buscador de dispositivos**: el campo de búsqueda de la barra
+  superior ya filtra por nombre, IP o MAC (además del filtro por tipo y por
+  VLAN).

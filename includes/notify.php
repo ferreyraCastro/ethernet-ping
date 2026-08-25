@@ -131,3 +131,82 @@ function maybe_notify_transition(
         $pdo->prepare('UPDATE status_events SET notified = 1 WHERE id = ?')->execute([$eventId]);
     }
 }
+
+/**
+ * Escalamiento: si un dispositivo/conexión sigue caído después de N minutos
+ * configurables, manda un segundo aviso (a un chat/correo de escalamiento,
+ * que puede ser distinto del habitual) — para lo que no se puede permitir
+ * que pase desapercibido. Se llama una vez al final de cada barrido de ping;
+ * revisa TODO lo que está actualmente en rojo, no solo lo que cambió recién.
+ */
+function check_escalations(PDO $pdo): void
+{
+    if ((string) get_setting($pdo, 'notify_escalation_enabled', '0') !== '1') {
+        return;
+    }
+    $thresholdMin = (int) get_setting($pdo, 'notify_escalation_minutes', 30);
+    if ($thresholdMin < 1) {
+        return;
+    }
+    $cutoff = time() - $thresholdMin * 60;
+
+    $devices = $pdo->query(
+        "SELECT id, name, maintenance_enabled, maintenance_until FROM devices WHERE status = 'red'"
+    )->fetchAll();
+    foreach ($devices as $d) {
+        if (is_device_in_maintenance($d)) continue;
+        escalate_if_due($pdo, 'device', (int) $d['id'], $d['name'], $cutoff);
+    }
+
+    $connections = $pdo->query(
+        "SELECT c.id, c.source_device_id, c.dest_device_id, sd.name AS source_name, dd.name AS dest_name
+           FROM connections c
+           JOIN devices sd ON sd.id = c.source_device_id
+           JOIN devices dd ON dd.id = c.dest_device_id
+          WHERE c.status = 'red'"
+    )->fetchAll();
+    foreach ($connections as $c) {
+        if (is_connection_in_maintenance($pdo, (int) $c['source_device_id'], (int) $c['dest_device_id'])) continue;
+        $label = "{$c['source_name']} → {$c['dest_name']}";
+        escalate_if_due($pdo, 'connection', (int) $c['id'], $label, $cutoff);
+    }
+}
+
+/** Si la caída actual de esta entidad ya superó el umbral y no se escaló todavía, escala. */
+function escalate_if_due(PDO $pdo, string $entityType, int $entityId, ?string $label, int $cutoff): void
+{
+    $stmt = $pdo->prepare(
+        "SELECT id, occurred_at, escalated FROM status_events
+          WHERE entity_type = ? AND entity_id = ? AND to_status = 'red'
+          ORDER BY occurred_at DESC LIMIT 1"
+    );
+    $stmt->execute([$entityType, $entityId]);
+    $event = $stmt->fetch();
+    if (!$event || (int) $event['escalated'] === 1) {
+        return;
+    }
+
+    $occurred = strtotime($event['occurred_at']);
+    if ($occurred === false || $occurred > $cutoff) {
+        return; // todavía no pasó el tiempo configurado
+    }
+
+    send_escalation_alert($pdo, $entityType, $label ?? ('#' . $entityId));
+    $pdo->prepare('UPDATE status_events SET escalated = 1 WHERE id = ?')->execute([$event['id']]);
+}
+
+function send_escalation_alert(PDO $pdo, string $entityType, string $label): void
+{
+    $kind = $entityType === 'device' ? 'Dispositivo' : 'Conexión';
+    $minutes = (int) get_setting($pdo, 'notify_escalation_minutes', 30);
+    $text = "🚨 ESCALADO — sigue caído hace más de {$minutes} min\n{$kind}: {$label}\n" . date('d/m/Y H:i');
+
+    $chatId = trim((string) get_setting($pdo, 'notify_escalation_telegram_chat_id', ''));
+    if ($chatId !== '') {
+        send_telegram_message((string) get_setting($pdo, 'notify_telegram_bot_token', ''), $chatId, $text);
+    }
+    $emailTo = trim((string) get_setting($pdo, 'notify_escalation_email_to', ''));
+    if ($emailTo !== '') {
+        send_email_notification($emailTo, "ethernet-ping: ESCALADO — {$label}", $text);
+    }
+}

@@ -14,6 +14,10 @@ const API = {
     settings: 'api/settings.php',
     events: 'api/events.php',
     traceroute: 'api/traceroute.php',
+    backup: 'api/backup.php',
+    deviceStats: 'api/device_stats.php',
+    auth: 'api/auth.php',
+    mapBackground: 'api/map_background.php',
 };
 
 const DEVICE_TYPES = [
@@ -138,6 +142,7 @@ async function loadStats() {
 // ============================================================ rendering: world/cards
 function renderWorld() {
     el.world.innerHTML = '';
+    el.world.appendChild(el.mapBackgroundImg); // el.world.innerHTML='' lo desprende; se vuelve a poner primero
     state.devices.forEach((d) => {
         const card = createCardEl(d);
         if (String(d.id) === String(state.selectedDeviceId)) card.classList.add('selected');
@@ -148,7 +153,7 @@ function renderWorld() {
 function createCardEl(device) {
     const t = TYPE_MAP[device.type] || TYPE_MAP.other;
     const card = document.createElement('div');
-    card.className = 'device-card';
+    card.className = 'device-card' + (device.maintenance_enabled ? ' maintenance' : '');
     card.dataset.id = device.id;
     card.style.left = device.pos_x + 'px';
     card.style.top = device.pos_y + 'px';
@@ -169,7 +174,17 @@ function createCardEl(device) {
     editBtn.textContent = '✏️';
     editBtn.title = 'Editar dispositivo';
     editBtn.addEventListener('click', (e) => { e.stopPropagation(); openDeviceModal(device); });
-    header.append(icon, name, editBtn);
+    header.append(icon, name);
+    if (device.maintenance_enabled) {
+        const badge = document.createElement('span');
+        badge.className = 'dc-maint-badge';
+        badge.textContent = '🛠';
+        badge.title = 'En mantenimiento' + (device.maintenance_until
+            ? (' hasta ' + formatDate(device.maintenance_until))
+            : ' (sin límite)') + (device.maintenance_note ? (' — ' + device.maintenance_note) : '');
+        header.appendChild(badge);
+    }
+    header.appendChild(editBtn);
 
     const meta = document.createElement('div');
     meta.className = 'dc-meta';
@@ -706,10 +721,17 @@ function openDeviceDetail(device, silent) {
     if (device.last_seen) html += field('Últ. vez activo', formatDate(device.last_seen));
     if (device.notes) html += field('Notas', escapeHtml(device.notes).replace(/\n/g, '<br>'));
 
+    if (device.maintenance_enabled) {
+        const until = device.maintenance_until ? ('hasta ' + formatDate(device.maintenance_until)) : 'sin límite';
+        html += field('🛠 Mantenimiento', `<span class="maint-active-label">Activo (${until})</span>` +
+            (device.maintenance_note ? ('<br><span class="muted">' + escapeHtml(device.maintenance_note) + '</span>') : ''));
+    }
+
     html += `<div class="detail-actions">
         <button class="btn btn-primary" id="btnEditFromDetail">✏️ Editar</button>
         <button class="btn" id="btnConnectFromDetail">🔗 Conectar desde acá</button>
         ${device.ip_address ? '<button class="btn" id="btnTraceroute">🛰️ Verificar ruta</button>' : ''}
+        <button class="btn" id="btnMaintenance">${device.maintenance_enabled ? '🛠 Editar mantenimiento' : '🛠 Activar mantenimiento'}</button>
     </div>`;
     if (device.ip_address) {
         html += `<div id="tracerouteBox" class="traceroute-box hidden"></div>`;
@@ -718,6 +740,11 @@ function openDeviceDetail(device, silent) {
     html += `<h3 style="font-size:11.5px;text-transform:uppercase;color:var(--text-muted);margin:14px 0 8px;">Conexiones (${myConns.length})</h3>`;
     html += myConns.length ? myConns.map((c) => connItemHtml(c, device.id)).join('') : '<p class="muted">Sin conexiones registradas.</p>';
 
+    if (device.ip_address) {
+        html += `<h3 style="font-size:11.5px;text-transform:uppercase;color:var(--text-muted);margin:14px 0 8px;">Latencia y disponibilidad</h3>`;
+        html += `<div id="deviceStatsBox"><p class="muted">Cargando…</p></div>`;
+    }
+
     html += `<h3 style="font-size:11.5px;text-transform:uppercase;color:var(--text-muted);margin:14px 0 8px;">Historial reciente</h3>`;
     html += `<div id="deviceHistoryBox"><p class="muted">Cargando…</p></div>`;
 
@@ -725,6 +752,9 @@ function openDeviceDetail(device, silent) {
     el.detailPanel.classList.remove('hidden');
 
     loadEntityHistory($('deviceHistoryBox'), 'device', device.id);
+    if (device.ip_address) {
+        loadDeviceStats($('deviceStatsBox'), device.id);
+    }
 
     $('btnEditFromDetail').addEventListener('click', () => openDeviceModal(device));
     $('btnConnectFromDetail').addEventListener('click', () => {
@@ -739,6 +769,7 @@ function openDeviceDetail(device, silent) {
     if (device.ip_address) {
         $('btnTraceroute').addEventListener('click', () => runTracerouteFor(device));
     }
+    $('btnMaintenance').addEventListener('click', () => openMaintenanceModal(device));
     el.detailBody.querySelectorAll('.conn-item').forEach((item) => {
         item.addEventListener('click', () => openConnModal(state.connById[item.dataset.connId]));
     });
@@ -770,6 +801,69 @@ function renderHistoryBox(containerEl, r) {
         return `<div class="history-row"><span>${escapeHtml(label)}</span><span class="muted">${formatDate(ev.occurred_at)}</span></div>`;
     }).join('');
     containerEl.innerHTML = summary + '<div class="history-list">' + rows + '</div>';
+}
+
+// ============================================================ latencia / uptime
+async function loadDeviceStats(containerEl, deviceId) {
+    if (!containerEl) return;
+    try {
+        const r = await apiFetch(API.deviceStats + '?device_id=' + deviceId + '&days=7');
+        containerEl.innerHTML = deviceStatsHtml(r);
+    } catch (e) {
+        containerEl.innerHTML = '<p class="muted">No se pudo cargar.</p>';
+    }
+}
+
+function deviceStatsHtml(r) {
+    let uptimeClass = 'up-unknown';
+    let uptimeLabel = 'Sin datos suficientes todavía';
+    if (r.uptime_pct !== null && r.uptime_pct !== undefined) {
+        uptimeClass = r.uptime_pct >= 99 ? 'up-good' : (r.uptime_pct >= 95 ? 'up-warn' : 'up-bad');
+        uptimeLabel = r.uptime_pct + '% en los últimos ' + r.days + ' días';
+    }
+    let html = `<div class="uptime-badge ${uptimeClass}">📈 ${escapeHtml(uptimeLabel)}</div>`;
+
+    const samples = r.samples || [];
+    const withMs = samples.filter((s) => s.avg_ms !== null && s.avg_ms !== undefined);
+    if (!samples.length) {
+        html += '<p class="muted" style="margin:6px 0 0;">Sin muestras todavía — se van juntando con cada ping automático.</p>';
+        return html;
+    }
+    if (withMs.length >= 2) {
+        html += latencySparklineSvg(samples);
+    }
+    html += latencyStripHtml(samples);
+    return html;
+}
+
+/** Línea de latencia (ms) en el tiempo, uniendo solo las muestras que tienen avg_ms. */
+function latencySparklineSvg(samples) {
+    const W = 300, H = 46;
+    const vals = samples.map((s) => s.avg_ms).filter((v) => v !== null && v !== undefined);
+    const max = Math.max(...vals, 1);
+    const n = samples.length;
+    const stepX = n > 1 ? W / (n - 1) : W;
+    const points = [];
+    samples.forEach((s, i) => {
+        if (s.avg_ms === null || s.avg_ms === undefined) return;
+        const x = i * stepX;
+        const y = H - 3 - (s.avg_ms / max) * (H - 6);
+        points.push(x.toFixed(1) + ',' + y.toFixed(1));
+    });
+    return `<svg class="lat-sparkline" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        <polyline points="${points.join(' ')}" class="lat-line"></polyline>
+    </svg>
+    <div class="lat-sparkline-caption muted">latencia (ms) · máx ${Math.round(max)} ms</div>`;
+}
+
+/** Franja de puntitos de color por estado, una por muestra — para ver caídas de un vistazo. */
+function latencyStripHtml(samples) {
+    const dots = samples.map((s) => {
+        const label = formatDate(s.checked_at) + ' · ' + (STATUS_LABEL[s.status] || s.status) +
+            (s.avg_ms !== null && s.avg_ms !== undefined ? (' · ' + s.avg_ms + ' ms') : '');
+        return `<span class="lat-strip-dot st-${s.status}" title="${escapeHtml(label)}"></span>`;
+    }).join('');
+    return `<div class="lat-strip">${dots}</div>`;
 }
 
 // ============================================================ traceroute
@@ -809,6 +903,61 @@ function tracerouteResultHtml(r) {
         <div class="tr-summary">${summary}</div>
         <div class="tr-hops">${hopsHtml}</div>
     </div>`;
+}
+
+// ============================================================ mantenimiento
+function openMaintenanceModal(device) {
+    $('maintenanceDeviceId').value = device.id;
+    $('maintenanceNote').value = device.maintenance_note || '';
+    $('maintenanceDuration').value = '60';
+    $('btnEndMaintenance').classList.toggle('hidden', !device.maintenance_enabled);
+    openModal(el.maintenanceModal);
+}
+
+async function saveMaintenance(e) {
+    e.preventDefault();
+    const id = $('maintenanceDeviceId').value;
+    const minutes = parseInt($('maintenanceDuration').value, 10);
+    let until = null;
+    if (minutes > 0) {
+        const d = new Date(Date.now() + minutes * 60000);
+        until = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' +
+            String(d.getDate()).padStart(2, '0') + ' ' + String(d.getHours()).padStart(2, '0') + ':' +
+            String(d.getMinutes()).padStart(2, '0') + ':00';
+    }
+    try {
+        await apiFetch(API.devices + '?id=' + id, 'PUT', {
+            maintenance_enabled: true,
+            maintenance_until: until,
+            maintenance_note: $('maintenanceNote').value.trim() || null,
+        });
+        toast('Mantenimiento activado.');
+        closeModal(el.maintenanceModal);
+        await loadAll();
+        const d = state.devicesById[id];
+        if (d) openDeviceDetail(d, true);
+    } catch (err) { toast(err.message, true); }
+}
+
+async function endMaintenance() {
+    const id = $('maintenanceDeviceId').value;
+    try {
+        await apiFetch(API.devices + '?id=' + id, 'PUT', {
+            maintenance_enabled: false,
+            maintenance_until: null,
+            maintenance_note: null,
+        });
+        toast('Mantenimiento desactivado.');
+        closeModal(el.maintenanceModal);
+        await loadAll();
+        const d = state.devicesById[id];
+        if (d) openDeviceDetail(d, true);
+    } catch (err) { toast(err.message, true); }
+}
+
+function initMaintenanceModal() {
+    el.maintenanceForm.addEventListener('submit', saveMaintenance);
+    $('btnEndMaintenance').addEventListener('click', endMaintenance);
 }
 
 // ============================================================ dashboard
@@ -897,7 +1046,7 @@ function initModalChrome() {
     document.querySelectorAll('.js-close-modal').forEach((btn) => {
         btn.addEventListener('click', () => closeModal(btn.closest('.modal-overlay')));
     });
-    [el.deviceModal, el.connModal, el.discoverModal, el.settingsModal].forEach((m) => {
+    [el.deviceModal, el.connModal, el.discoverModal, el.settingsModal, el.maintenanceModal].forEach((m) => {
         m.addEventListener('click', (e) => { if (e.target === m) closeModal(m); });
     });
     document.addEventListener('keydown', (e) => {
@@ -906,6 +1055,7 @@ function initModalChrome() {
         if (!el.connModal.classList.contains('hidden')) closeModal(el.connModal);
         if (!el.discoverModal.classList.contains('hidden')) closeModal(el.discoverModal);
         if (!el.settingsModal.classList.contains('hidden')) closeModal(el.settingsModal);
+        if (!el.maintenanceModal.classList.contains('hidden')) closeModal(el.maintenanceModal);
         if (state.connectMode) exitConnectMode(true);
     });
 }
@@ -1347,9 +1497,18 @@ async function openSettingsModal() {
         $('setEmailEnabled').checked = s.notify_email_enabled === '1';
         $('setEmailTo').value = s.notify_email_to || '';
         $('setCooldown').value = s.notify_cooldown_minutes || 15;
+        $('setEscalationEnabled').checked = s.notify_escalation_enabled === '1';
+        $('setEscalationMinutes').value = s.notify_escalation_minutes || 30;
+        $('setEscalationTelegramChat').value = s.notify_escalation_telegram_chat_id || '';
+        $('setEscalationEmail').value = s.notify_escalation_email_to || '';
+        $('setSamplesRetention').value = s.ping_samples_retention_hours || 72;
+        $('mapBgOpacity').value = s.map_background_opacity || 35;
+        $('backupResult').textContent = '';
+        $('mapBgResult').textContent = '';
     } catch (e) {
         toast('No se pudo cargar la configuración: ' + e.message, true);
     }
+    await refreshAuthStatus();
 }
 
 async function saveSettings() {
@@ -1363,6 +1522,12 @@ async function saveSettings() {
         notify_email_enabled: $('setEmailEnabled').checked ? '1' : '0',
         notify_email_to: $('setEmailTo').value.trim(),
         notify_cooldown_minutes: String(parseInt($('setCooldown').value, 10) || 0),
+        notify_escalation_enabled: $('setEscalationEnabled').checked ? '1' : '0',
+        notify_escalation_minutes: String(parseInt($('setEscalationMinutes').value, 10) || 30),
+        notify_escalation_telegram_chat_id: $('setEscalationTelegramChat').value.trim(),
+        notify_escalation_email_to: $('setEscalationEmail').value.trim(),
+        ping_samples_retention_hours: String(parseInt($('setSamplesRetention').value, 10) || 72),
+        map_background_opacity: String(parseInt($('mapBgOpacity').value, 10) || 35),
     };
     try {
         await apiFetch(API.settings, 'PUT', payload);
@@ -1406,6 +1571,161 @@ async function testEmail() {
     } finally { btn.disabled = false; }
 }
 
+// ============================================================ backup / restore
+function exportBackup() {
+    window.open(API.backup + '?action=export', '_blank');
+}
+
+function importBackupFile(file) {
+    const resultEl = $('backupResult');
+    const sure = confirm(
+        'Esto va a REEMPLAZAR todos los dispositivos, conexiones e historial actuales por ' +
+        'los del archivo "' + file.name + '". ¿Confirmás que querés restaurar este backup?'
+    );
+    if (!sure) return;
+
+    const reader = new FileReader();
+    reader.onload = async () => {
+        let parsed;
+        try {
+            parsed = JSON.parse(reader.result);
+        } catch (e) {
+            resultEl.textContent = '❌ El archivo no es un JSON válido.';
+            return;
+        }
+        resultEl.textContent = 'Restaurando…';
+        try {
+            const r = await apiFetch(API.backup + '?action=import', 'POST', parsed);
+            resultEl.textContent = `✅ Restaurado: ${r.restored.devices} dispositivos, ${r.restored.connections} conexiones.`;
+            toast('Backup restaurado.');
+            await loadAll();
+            await loadStats();
+        } catch (e) {
+            resultEl.textContent = '❌ ' + e.message;
+        }
+    };
+    reader.onerror = () => { resultEl.textContent = '❌ No se pudo leer el archivo.'; };
+    reader.readAsText(file);
+}
+
+// ============================================================ login / seguridad
+async function refreshAuthStatus() {
+    $('authResult').textContent = '';
+    $('authCurrentPassword').value = '';
+    $('authNewPassword').value = '';
+    try {
+        const r = await apiFetch(API.auth + '?action=status');
+        $('authStatusLabel').textContent = r.enabled
+            ? '🔒 El login está activado: hace falta contraseña para entrar al mapa.'
+            : '🔓 El login está desactivado: cualquiera con la URL puede entrar y editar.';
+        $('authCurrentRow').classList.toggle('hidden', !r.enabled);
+    } catch (e) {
+        $('authStatusLabel').textContent = 'No se pudo consultar el estado del login.';
+    }
+}
+
+async function saveAuthPassword() {
+    const btn = $('btnSetPassword');
+    const resultEl = $('authResult');
+    const newPassword = $('authNewPassword').value;
+    if (newPassword && newPassword.length < 4 &&
+        !confirm('La contraseña tiene menos de 4 caracteres y el servidor la va a rechazar. ¿Igual intentar?')) {
+        return;
+    }
+    btn.disabled = true;
+    try {
+        const r = await apiFetch(API.auth + '?action=set_password', 'POST', {
+            current_password: $('authCurrentPassword').value,
+            new_password: newPassword,
+        });
+        resultEl.className = 'settings-test-result ok';
+        resultEl.textContent = r.enabled ? '✅ Contraseña guardada.' : '✅ Login desactivado.';
+        await refreshAuthStatus();
+        await renderTopbarLogoutButton();
+    } catch (e) {
+        resultEl.className = 'settings-test-result error';
+        resultEl.textContent = '❌ ' + e.message;
+    } finally { btn.disabled = false; }
+}
+
+async function renderTopbarLogoutButton() {
+    // btnLogout solo existe en el HTML si el login ya estaba activado al cargar
+    // la página; si se acaba de activar/desactivar ahora, esto lo agrega/saca
+    // sin necesidad de recargar toda la página.
+    try {
+        const r = await apiFetch(API.auth + '?action=status');
+        let btn = document.getElementById('btnLogout');
+        if (r.enabled && !btn) {
+            btn = document.createElement('button');
+            btn.id = 'btnLogout';
+            btn.className = 'btn';
+            btn.title = 'Cerrar sesión';
+            btn.textContent = '🚪 Salir';
+            btn.addEventListener('click', doLogout);
+            $('btnSettings').insertAdjacentElement('afterend', btn);
+        } else if (!r.enabled && btn) {
+            btn.remove();
+        }
+    } catch (e) { /* silencioso */ }
+}
+
+async function doLogout() {
+    try { await apiFetch(API.auth + '?action=logout', 'POST', {}); } catch (e) { /* igual redirige */ }
+    window.location.href = 'login.php';
+}
+
+// ============================================================ fondo del mapa
+function applyMapBackground(url, opacityPct) {
+    if (url) {
+        el.mapBackgroundImg.src = url;
+        el.mapBackgroundImg.classList.remove('hidden');
+    } else {
+        el.mapBackgroundImg.removeAttribute('src');
+        el.mapBackgroundImg.classList.add('hidden');
+    }
+    el.mapBackgroundImg.style.opacity = String((opacityPct || 35) / 100);
+}
+
+async function loadMapBackground() {
+    try {
+        const r = await apiFetch(API.settings);
+        const s = r.settings || {};
+        applyMapBackground(s.map_background_image || '', parseInt(s.map_background_opacity, 10) || 35);
+    } catch (e) { /* silencioso: el fondo es solo estético */ }
+}
+
+async function uploadMapBackground(file) {
+    const resultEl = $('mapBgResult');
+    resultEl.className = 'settings-test-result';
+    resultEl.textContent = 'Subiendo…';
+    const form = new FormData();
+    form.append('image', file);
+    try {
+        const res = await fetch(API.mapBackground, { method: 'POST', body: form });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) throw new Error((data && data.error) || 'Error al subir la imagen.');
+        resultEl.className = 'settings-test-result ok';
+        resultEl.textContent = '✅ Fondo actualizado.';
+        applyMapBackground(data.url, parseInt($('mapBgOpacity').value, 10) || 35);
+    } catch (e) {
+        resultEl.className = 'settings-test-result error';
+        resultEl.textContent = '❌ ' + e.message;
+    }
+}
+
+async function removeMapBackground() {
+    const resultEl = $('mapBgResult');
+    try {
+        await fetch(API.mapBackground, { method: 'DELETE' });
+        applyMapBackground('', 35);
+        resultEl.className = 'settings-test-result ok';
+        resultEl.textContent = '✅ Fondo quitado.';
+    } catch (e) {
+        resultEl.className = 'settings-test-result error';
+        resultEl.textContent = '❌ No se pudo quitar el fondo.';
+    }
+}
+
 // ============================================================ init
 function cacheEls() {
     el = {
@@ -1423,6 +1743,8 @@ function cacheEls() {
         discoverAnchorDevice: $('discoverAnchorDevice'), discoverMarkWifi: $('discoverMarkWifi'),
         settingsModal: $('settingsModal'),
         legend: $('legend'), connTooltip: $('connTooltip'),
+        maintenanceModal: $('maintenanceModal'), maintenanceForm: $('maintenanceForm'),
+        mapBackgroundImg: $('mapBackgroundImg'),
         toast: $('toast'),
     };
 }
@@ -1435,6 +1757,7 @@ function init() {
     initModalChrome();
     initDeviceModal();
     initConnModal();
+    initMaintenanceModal();
     applyTransform();
 
     el.searchInput.addEventListener('input', (e) => { state.search = e.target.value; applyFilters(); });
@@ -1463,9 +1786,27 @@ function init() {
     $('btnTestTelegram').addEventListener('click', () => testTelegram('up'));
     $('btnTestTelegramDown').addEventListener('click', () => testTelegram('down'));
     $('btnTestEmail').addEventListener('click', testEmail);
+    $('btnBackupExport').addEventListener('click', exportBackup);
+    $('backupImportFile').addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (file) importBackupFile(file);
+        e.target.value = '';
+    });
+    $('btnSetPassword').addEventListener('click', saveAuthPassword);
+    if ($('btnLogout')) $('btnLogout').addEventListener('click', doLogout);
+    $('mapBgFile').addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (file) uploadMapBackground(file);
+        e.target.value = '';
+    });
+    $('btnMapBgRemove').addEventListener('click', removeMapBackground);
+    $('mapBgOpacity').addEventListener('input', (e) => {
+        el.mapBackgroundImg.style.opacity = String((parseInt(e.target.value, 10) || 35) / 100);
+    });
 
     loadAll();
     loadStats();
+    loadMapBackground();
     startPolling();
 }
 
